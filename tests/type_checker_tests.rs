@@ -1024,7 +1024,7 @@ fn test_if_let_optional_pattern() {
         panic!("Expected some pattern");
     };
     assert_eq!(inner.type_id, TypeId::I64);
-    assert!(matches!(&inner.kind, PatKind::Binding(name) if name == "inner"));
+    assert!(matches!(&inner.kind, PatKind::Binding(name) if name == "local.inner.1"));
 
     assert!(typecheck!("fn f(value: ?i64) { if let none = value {} }").is_ok());
     assert!(

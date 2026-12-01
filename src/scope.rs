@@ -96,7 +96,7 @@ impl Scope {
 
 #[derive(Debug, Clone)]
 pub enum ScopeObject {
-    Var(TypeId),
+    Var { type_id: TypeId, symbol: String },
     Const(Const),
     Static(Static),
     Function(Function),

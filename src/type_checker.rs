@@ -53,6 +53,7 @@ pub struct TypeChecker<'a> {
     types: &'a mut TypeContext,
     namespace: Option<String>,
     td_paths: HashMap<String, String>,
+    local_counter: usize,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -72,6 +73,7 @@ impl<'a> TypeChecker<'a> {
             types,
             namespace,
             td_paths,
+            local_counter: 0,
         }
     }
 
@@ -89,6 +91,12 @@ impl<'a> TypeChecker<'a> {
         } else {
             path.to_string()
         }
+    }
+
+    fn new_local_symbol(&mut self, name: &str) -> String {
+        let id = self.local_counter;
+        self.local_counter += 1;
+        format!("local.{name}.{id}")
     }
 
     fn eval_const_expr(&mut self, expr: &hir::Expr) -> Result<hir::ConstVal, TypeError> {
@@ -627,7 +635,7 @@ impl<'a> TypeChecker<'a> {
             ScopeObject::TypeAlias(_) => self.resolve_type_alias(name, obj),
             ScopeObject::ExternStatic(_) => self.resolve_extern_static_decl(name, obj),
             ScopeObject::ExternFunction(_) => self.resolve_extern_function_decl(name, obj),
-            ScopeObject::Var(_) => Ok(()),
+            ScopeObject::Var { .. } => Ok(()),
         }
     }
     fn resolve_const_decl(&mut self, name: &str, obj: ScopeObject) -> Result<(), TypeError> {
@@ -1069,11 +1077,17 @@ impl<'a> TypeChecker<'a> {
             kind: ScopeKind::Function { return_type_id },
             objects: HashMap::new(),
         });
+        self.local_counter = 0;
 
         let mut hir_params = Vec::new();
         for param in &func.params {
-            let param_type_id = self.lower_type(&param.type_ann)?;
-            let obj = ScopeObject::Var(param_type_id);
+            let type_id = self.lower_type(&param.type_ann)?;
+            let symbol = self.new_local_symbol(&param.name);
+            let obj = ScopeObject::Var {
+                type_id,
+                symbol: symbol.clone(),
+            };
+
             if self
                 .scopes
                 .last_mut()
@@ -1085,9 +1099,10 @@ impl<'a> TypeChecker<'a> {
                     param.span,
                 ));
             }
+
             hir_params.push(hir::Param {
-                name: param.name.clone(),
-                type_id: param_type_id,
+                name: symbol,
+                type_id,
                 span: param.span,
             });
         }
@@ -1291,10 +1306,17 @@ impl<'a> TypeChecker<'a> {
     fn check_pattern(&mut self, pat: &ast::Pat, expected: TypeId) -> Result<hir::Pat, TypeError> {
         let kind = match &pat.kind {
             ast::PatKind::Binding(name) => {
+                let symbol = self.new_local_symbol(name);
                 if self
                     .scopes
                     .last_mut()
-                    .insert(name.clone(), ScopeObject::Var(expected))
+                    .insert(
+                        name.clone(),
+                        ScopeObject::Var {
+                            type_id: expected,
+                            symbol: symbol.clone(),
+                        },
+                    )
                     .is_some()
                 {
                     return Err(TypeError::new(
@@ -1303,7 +1325,7 @@ impl<'a> TypeChecker<'a> {
                     ));
                 }
 
-                hir::PatKind::Binding(name.clone())
+                hir::PatKind::Binding(symbol)
             }
             ast::PatKind::Some(inner) => {
                 let TypeKind::Optional(payload) = &self.types.get(expected).kind else {
@@ -1582,8 +1604,8 @@ impl<'a> TypeChecker<'a> {
         self.resolve_declaration(&name)?;
 
         match self.scopes.lookup(&name) {
-            Some(ScopeObject::Var(type_id)) => Ok(hir::Expr {
-                kind: hir::ExprKind::Place(hir::Place::Local(name)),
+            Some(ScopeObject::Var { type_id, symbol }) => Ok(hir::Expr {
+                kind: hir::ExprKind::Place(hir::Place::Local(symbol.clone())),
                 type_id: *type_id,
                 span: expr.span,
             }),
