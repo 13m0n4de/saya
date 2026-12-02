@@ -107,6 +107,10 @@ impl<'a> CodeGen<'a> {
         Ok(module.to_string())
     }
 
+    fn is_zst(&self, type_id: TypeId) -> bool {
+        self.types.get(type_id).size == 0
+    }
+
     fn qbe_type(&mut self, type_id: TypeId) -> qbe::Type {
         let ty = self.types.get(type_id);
         match &ty.kind {
@@ -210,6 +214,7 @@ impl<'a> CodeGen<'a> {
 
         let qbe_fields: Vec<_> = fields
             .iter()
+            .filter(|field| !self.is_zst(field.type_id))
             .map(|field| {
                 let field_ty = self.types.get(field.type_id);
                 let qbe_ty = if field_ty.is_aggregate {
@@ -379,6 +384,10 @@ impl<'a> CodeGen<'a> {
         offset: u64,
         type_id: TypeId,
     ) -> qbe::Value {
+        if self.is_zst(type_id) {
+            return qbe::Value::Const(0);
+        }
+
         let addr = if offset == 0 {
             base_addr
         } else {
@@ -410,6 +419,10 @@ impl<'a> CodeGen<'a> {
         value: qbe::Value,
         type_id: TypeId,
     ) {
+        if self.is_zst(type_id) {
+            return;
+        }
+
         let addr = if offset == 0 {
             base_addr
         } else {
@@ -437,6 +450,10 @@ impl<'a> CodeGen<'a> {
         src: qbe::Value,
         type_id: TypeId,
     ) {
+        if self.is_zst(type_id) {
+            return;
+        }
+
         let type_kind = self.types.get(type_id).kind.clone();
         match type_kind {
             TypeKind::Slice(elem) => {
@@ -575,6 +592,10 @@ impl<'a> CodeGen<'a> {
         src: qbe::Value,
         type_id: TypeId,
     ) {
+        if self.is_zst(type_id) {
+            return;
+        }
+
         if self.types.get(type_id).is_aggregate {
             self.copy_aggregate(qfunc, dest_addr, src, type_id);
         } else {
@@ -589,6 +610,10 @@ impl<'a> CodeGen<'a> {
         addr: qbe::Value,
         type_id: TypeId,
     ) -> qbe::Value {
+        if self.is_zst(type_id) {
+            return qbe::Value::Const(0);
+        }
+
         if self.types.get(type_id).is_aggregate {
             match addr {
                 addr @ (qbe::Value::Temporary(_) | qbe::Value::Global(_)) => addr,
@@ -799,7 +824,7 @@ impl<'a> CodeGen<'a> {
         let def = match type_kind {
             TypeKind::Struct(_, fields) => {
                 for field in &fields {
-                    if self.types.get(field.type_id).is_aggregate {
+                    if !self.is_zst(field.type_id) && self.types.get(field.type_id).is_aggregate {
                         self.generate_type_def(field.type_id);
                     }
                 }
@@ -854,19 +879,21 @@ impl<'a> CodeGen<'a> {
         let params: Vec<(qbe::Type, qbe::Value)> = func
             .params
             .iter()
-            .map(|param| {
+            .filter_map(|param| {
+                if self.is_zst(param.type_id) {
+                    return None;
+                }
                 let qbe_ty = self.qbe_type(param.type_id);
                 let value = qbe::Value::Temporary(format!("{}.param", param.name));
-                (qbe_ty, value)
+                Some((qbe_ty, value))
             })
             .collect();
 
-        let qbe_return_type: Option<qbe::Type> =
-            if func.return_type_id == TypeId::Unit || func.return_type_id == TypeId::Never {
-                None
-            } else {
-                Some(self.qbe_type(func.return_type_id))
-            };
+        let qbe_return_type: Option<qbe::Type> = if self.is_zst(func.return_type_id) {
+            None
+        } else {
+            Some(self.qbe_type(func.return_type_id))
+        };
 
         let symbol = func.symbol.clone();
         let linkage = match vis {
@@ -881,8 +908,10 @@ impl<'a> CodeGen<'a> {
 
         for param in &func.params {
             let addr = self.alloc_named(&mut qfunc, param.name.clone(), param.type_id);
-            let param_value = qbe::Value::Temporary(format!("{}.param", param.name));
-            self.store_value(&mut qfunc, addr, param_value, param.type_id);
+            if !self.is_zst(param.type_id) {
+                let param_value = qbe::Value::Temporary(format!("{}.param", param.name));
+                self.store_value(&mut qfunc, addr, param_value, param.type_id);
+            }
         }
 
         let block_value = self.generate_block(&mut qfunc, block)?;
@@ -895,7 +924,7 @@ impl<'a> CodeGen<'a> {
             {
                 qfunc.add_instr(qbe::Instr::Hlt);
             }
-        } else if block.type_id == TypeId::Unit {
+        } else if self.is_zst(block.type_id) {
             qfunc.add_instr(qbe::Instr::Ret(None));
         } else {
             qfunc.add_instr(qbe::Instr::Ret(Some(block_value)));
@@ -1274,10 +1303,13 @@ impl<'a> CodeGen<'a> {
             unreachable!()
         };
 
-        let value = ret_expr
-            .as_ref()
-            .map(|e| self.generate_expression(qfunc, e))
-            .transpose()?;
+        let value = match ret_expr {
+            Some(e) => {
+                let val = self.generate_expression(qfunc, e)?;
+                (!self.is_zst(e.type_id)).then_some(val)
+            }
+            None => None,
+        };
 
         qfunc.add_instr(qbe::Instr::Ret(value));
 
@@ -1294,18 +1326,20 @@ impl<'a> CodeGen<'a> {
                 if let Some(val_expr) = val_expr {
                     let val = self.generate_expression(qfunc, val_expr)?;
 
-                    let predecessor = qfunc
-                        .blocks
-                        .last()
-                        .expect("ICE: no current block when generating break value")
-                        .label
-                        .clone();
+                    if !self.is_zst(val_expr.type_id) {
+                        let predecessor = qfunc
+                            .blocks
+                            .last()
+                            .expect("ICE: no current block when generating break value")
+                            .label
+                            .clone();
 
-                    self.loops
-                        .last_mut()
-                        .expect("ICE: break_values push outside of loop")
-                        .break_values
-                        .push((predecessor, val));
+                        self.loops
+                            .last_mut()
+                            .expect("ICE: break_values push outside of loop")
+                            .break_values
+                            .push((predecessor, val));
+                    }
                 }
 
                 let loop_ctx = self.loops.last_mut().expect("ICE: break outside of loop");
@@ -1380,13 +1414,16 @@ impl<'a> CodeGen<'a> {
 
         // %array_base =l alloc8 {array_size}
         let array_base = self.alloc_local(qfunc, expr.type_id);
+        let elem_val: qbe::Value = self.generate_expression(qfunc, elem)?;
+
+        if self.is_zst(expr.type_id) {
+            return Ok(array_base);
+        }
 
         let label_id = self.new_label();
         let cond_label = format!("fill.{label_id}.cond");
         let body_label = format!("fill.{label_id}.body");
         let end_label = format!("fill.{label_id}.end");
-
-        let elem_val: qbe::Value = self.generate_expression(qfunc, elem)?;
 
         // %i_slot =l alloc8 8
         // storel 0, %i_slot
@@ -1684,11 +1721,13 @@ impl<'a> CodeGen<'a> {
         let mut qbe_args = Vec::new();
         for arg in &call.args {
             let arg_val = self.generate_expression(qfunc, arg)?;
-            let arg_ty = self.qbe_type(arg.type_id);
-            qbe_args.push((arg_ty, arg_val));
+            if !self.is_zst(arg.type_id) {
+                let arg_ty = self.qbe_type(arg.type_id);
+                qbe_args.push((arg_ty, arg_val));
+            }
         }
 
-        if expr.type_id == TypeId::Unit || expr.type_id == TypeId::Never {
+        if self.is_zst(expr.type_id) {
             qfunc.add_instr(qbe::Instr::Call(symbol, qbe_args, call.variadic_start));
             Ok(qbe::Value::Const(0))
         } else {
@@ -1907,27 +1946,28 @@ impl<'a> CodeGen<'a> {
                 qfunc.add_block(end_label);
 
                 // Determine result based on expression type and branch types
-                match expr.type_id {
-                    TypeId::Unit | TypeId::Never => Ok(qbe::Value::Const(0)),
-                    _ => match (then_is_never, else_is_never) {
-                        (true, false) => {
-                            // Only else branch has value
-                            Ok(else_result)
-                        }
-                        (false, true) => {
-                            // Only then branch has value
-                            Ok(then_result)
-                        }
-                        (false, false) => Ok(self.assign_to_temp(
-                            qfunc,
-                            expr.type_id,
-                            qbe::Instr::Phi(vec![
-                                (then_predecessor, then_result),
-                                (else_predecessor, else_result),
-                            ]),
-                        )),
-                        (true, true) => unreachable!(),
-                    },
+                if self.is_zst(expr.type_id) {
+                    return Ok(qbe::Value::Const(0));
+                }
+
+                match (then_is_never, else_is_never) {
+                    (true, false) => {
+                        // Only else branch has value
+                        Ok(else_result)
+                    }
+                    (false, true) => {
+                        // Only then branch has value
+                        Ok(then_result)
+                    }
+                    (false, false) => Ok(self.assign_to_temp(
+                        qfunc,
+                        expr.type_id,
+                        qbe::Instr::Phi(vec![
+                            (then_predecessor, then_result),
+                            (else_predecessor, else_result),
+                        ]),
+                    )),
+                    (true, true) => unreachable!(),
                 }
             }
         }
@@ -2008,7 +2048,7 @@ impl<'a> CodeGen<'a> {
 
         qfunc.add_block(end_label);
 
-        if loop_ctx.break_values.is_empty() {
+        if self.is_zst(expr.type_id) || loop_ctx.break_values.is_empty() {
             Ok(qbe::Value::Const(0))
         } else {
             Ok(self.assign_to_temp(
