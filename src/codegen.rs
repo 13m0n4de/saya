@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use crate::{
     hir::*,
     span::Span,
-    types::{Field, Niche, Type, TypeContext, TypeId, TypeKind},
+    types::{Field, Niche, TypeContext, TypeId, TypeKind},
 };
 
 #[derive(Debug)]
@@ -346,22 +346,30 @@ impl<'a> CodeGen<'a> {
         id
     }
 
-    fn alloc_local(&mut self, qfunc: &mut qbe::Function, ty: &Type) -> qbe::Value {
-        let size = ty.size;
-        let align = ty.align;
-        let name = self.new_temp();
+    fn alloc_named(&self, qfunc: &mut qbe::Function, name: String, type_id: TypeId) -> qbe::Value {
+        let ty = self.types.get(type_id);
         let addr = qbe::Value::Temporary(name);
 
-        let alloc_instr = if align >= 16 {
-            qbe::Instr::Alloc16(size as u128)
-        } else if align >= 8 {
-            qbe::Instr::Alloc8(size as u64)
+        let alloc_instr = if ty.align >= 16 {
+            qbe::Instr::Alloc16(ty.size as u128)
+        } else if ty.align >= 8 {
+            qbe::Instr::Alloc8(ty.size as u64)
         } else {
-            qbe::Instr::Alloc4(size as u32)
+            qbe::Instr::Alloc4(ty.size as u32)
         };
 
-        qfunc.assign_instr(addr.clone(), qbe::Type::Long, alloc_instr);
+        let start = qfunc
+            .blocks
+            .first_mut()
+            .expect("ICE: function must have a @start block");
+        debug_assert_eq!(start.label, "start");
+        start.assign_instr(addr.clone(), qbe::Type::Long, alloc_instr);
         addr
+    }
+
+    fn alloc_local(&mut self, qfunc: &mut qbe::Function, type_id: TypeId) -> qbe::Value {
+        let name = self.new_temp();
+        self.alloc_named(qfunc, name, type_id)
     }
 
     fn load_field(
@@ -450,8 +458,7 @@ impl<'a> CodeGen<'a> {
 
                 // %i_slot =l alloc8 8
                 // storel 0, %i_slot
-                let i_slot = qbe::Value::Temporary(self.new_temp());
-                qfunc.assign_instr(i_slot.clone(), qbe::Type::Long, qbe::Instr::Alloc8(8));
+                let i_slot = self.alloc_local(qfunc, TypeId::I64);
                 qfunc.add_instr(qbe::Instr::Store(
                     qbe::Type::Long,
                     i_slot.clone(),
@@ -870,27 +877,13 @@ impl<'a> CodeGen<'a> {
         let mut qfunc = qbe::Function::new(linkage, symbol, params, qbe_return_type);
 
         qfunc.add_block("start");
+        qfunc.add_block("body");
 
         for param in &func.params {
-            let addr = qbe::Value::Temporary(param.name.clone());
-
-            let param_type = self.types.get(param.type_id);
-            let param_size = param_type.size;
-            let param_align = param_type.align;
-            let alloc_instr = if param_align >= 16 {
-                qbe::Instr::Alloc16(param_size as u128)
-            } else if param_align >= 8 {
-                qbe::Instr::Alloc8(param_size as u64)
-            } else {
-                qbe::Instr::Alloc4(param_size as u32)
-            };
-            qfunc.assign_instr(addr.clone(), qbe::Type::Long, alloc_instr);
-
+            let addr = self.alloc_named(&mut qfunc, param.name.clone(), param.type_id);
             let param_value = qbe::Value::Temporary(format!("{}.param", param.name));
             self.store_value(&mut qfunc, addr, param_value, param.type_id);
         }
-
-        qfunc.add_block("body");
 
         let block_value = self.generate_block(&mut qfunc, block)?;
 
@@ -987,7 +980,6 @@ impl<'a> CodeGen<'a> {
         let TypeKind::Optional(payload_type_id) = self.types.get(expr.type_id).kind else {
             unreachable!()
         };
-        let optional_ty = self.types.get(expr.type_id).clone();
         let payload_ty = self.types.get(payload_type_id).clone();
 
         if let Some(Niche::NullPointer) = payload_ty.niche {
@@ -997,7 +989,7 @@ impl<'a> CodeGen<'a> {
             };
         }
 
-        let optional_addr = self.alloc_local(qfunc, &optional_ty);
+        let optional_addr = self.alloc_local(qfunc, expr.type_id);
         match optional {
             Optional::None => {
                 self.store_field(
@@ -1047,8 +1039,7 @@ impl<'a> CodeGen<'a> {
             unreachable!()
         };
 
-        let ty = self.types.get(expr.type_id).clone();
-        let struct_addr = self.alloc_local(qfunc, &ty);
+        let struct_addr = self.alloc_local(qfunc, expr.type_id);
 
         for field_init in &struct_expr.fields {
             let field_info = fields
@@ -1354,14 +1345,8 @@ impl<'a> CodeGen<'a> {
 
         let elem_type = self.types.get(elem_ty);
         let elem_size = elem_type.size as u64;
-        let array_size = elements.len() as u64 * elem_size;
-        let array_name = self.new_temp();
-        let array_ptr = qbe::Value::Temporary(array_name.clone());
-        qfunc.assign_instr(
-            array_ptr.clone(),
-            qbe::Type::Long,
-            qbe::Instr::Alloc8(array_size),
-        );
+
+        let array_ptr = self.alloc_local(qfunc, expr.type_id);
 
         for (i, elem) in elements.iter().enumerate() {
             let elem_val: qbe::Value = self.generate_expression(qfunc, elem)?;
@@ -1369,7 +1354,7 @@ impl<'a> CodeGen<'a> {
             self.store_field(qfunc, array_ptr.clone(), offset, elem_val, elem_ty);
         }
 
-        Ok(qbe::Value::Temporary(array_name))
+        Ok(array_ptr)
     }
 
     fn generate_expr_repeat(
@@ -1392,16 +1377,9 @@ impl<'a> CodeGen<'a> {
         };
 
         let elem_size = self.types.get(elem_ty).size;
-        let array_size = (*count * elem_size) as u64;
-        let array_name = self.new_temp();
-        let array_base = qbe::Value::Temporary(array_name.clone());
 
         // %array_base =l alloc8 {array_size}
-        qfunc.assign_instr(
-            array_base.clone(),
-            qbe::Type::Long,
-            qbe::Instr::Alloc8(array_size),
-        );
+        let array_base = self.alloc_local(qfunc, expr.type_id);
 
         let label_id = self.new_label();
         let cond_label = format!("fill.{label_id}.cond");
@@ -1412,8 +1390,7 @@ impl<'a> CodeGen<'a> {
 
         // %i_slot =l alloc8 8
         // storel 0, %i_slot
-        let i_slot = qbe::Value::Temporary(self.new_temp());
-        qfunc.assign_instr(i_slot.clone(), qbe::Type::Long, qbe::Instr::Alloc8(8));
+        let i_slot = self.alloc_local(qfunc, TypeId::I64);
         qfunc.add_instr(qbe::Instr::Store(
             qbe::Type::Long,
             i_slot.clone(),
@@ -1490,7 +1467,7 @@ impl<'a> CodeGen<'a> {
         // @fill.{label_id}.end
         qfunc.add_block(end_label);
 
-        Ok(qbe::Value::Temporary(array_name))
+        Ok(array_base)
     }
 
     fn generate_expr_index(
@@ -1591,7 +1568,8 @@ impl<'a> CodeGen<'a> {
         let data_label = self.emit_string_data(s);
 
         // Allocate slice on stack: { ptr: l, len: l }
-        let slice_addr = self.alloc_local(qfunc, &Type::slice(TypeId::U8));
+        let slice_ty = self.types.mk_slice(TypeId::U8);
+        let slice_addr = self.alloc_local(qfunc, slice_ty);
 
         // Store ptr field
         let ptr = qbe::Value::Global(data_label);
@@ -1629,14 +1607,14 @@ impl<'a> CodeGen<'a> {
             }
             ConstValKind::String(s) => self.generate_string_slice(qfunc, s),
             ConstValKind::Struct(field_values) => {
-                let (fields, ty) = {
+                let fields = {
                     let type_ref = self.types.get(val.type_id);
                     let TypeKind::Struct(_, fields) = &type_ref.kind else {
                         unreachable!()
                     };
-                    (fields.clone(), type_ref.clone())
+                    fields.clone()
                 };
-                let struct_addr = self.alloc_local(qfunc, &ty);
+                let struct_addr = self.alloc_local(qfunc, val.type_id);
                 let field_values = field_values.clone();
                 for (field, field_val) in fields.iter().zip(field_values.iter()) {
                     let gv = self.generate_const_val(qfunc, field_val);
@@ -1657,20 +1635,16 @@ impl<'a> CodeGen<'a> {
                     };
                     self.types.get(elem_type_id).size as u64
                 };
-                let array_size = elems.len() as u64 * elem_size;
-                let array_name = self.new_temp();
-                let array_ptr = qbe::Value::Temporary(array_name.clone());
-                qfunc.assign_instr(
-                    array_ptr.clone(),
-                    qbe::Type::Long,
-                    qbe::Instr::Alloc8(array_size),
-                );
+
+                let array_ptr = self.alloc_local(qfunc, val.type_id);
+
                 for (i, elem_val) in elems.iter().enumerate() {
                     let offset = i as u64 * elem_size;
                     let gv = self.generate_const_val(qfunc, elem_val);
                     self.store_field(qfunc, array_ptr.clone(), offset, gv, elem_val.type_id);
                 }
-                qbe::Value::Temporary(array_name)
+
+                array_ptr
             }
             ConstValKind::Repeat(elem, count) => {
                 let elem_size = {
@@ -1679,20 +1653,16 @@ impl<'a> CodeGen<'a> {
                     };
                     self.types.get(elem_type_id).size as u64
                 };
-                let array_size = *count as u64 * elem_size;
-                let array_name = self.new_temp();
-                let array_ptr = qbe::Value::Temporary(array_name.clone());
-                qfunc.assign_instr(
-                    array_ptr.clone(),
-                    qbe::Type::Long,
-                    qbe::Instr::Alloc8(array_size),
-                );
+
+                let array_ptr = self.alloc_local(qfunc, val.type_id);
+
                 for i in 0..*count {
                     let offset = i as u64 * elem_size;
                     let gv = self.generate_const_val(qfunc, elem);
                     self.store_field(qfunc, array_ptr.clone(), offset, gv, elem.type_id);
                 }
-                qbe::Value::Temporary(array_name)
+
+                array_ptr
             }
         }
     }
@@ -1761,17 +1731,7 @@ impl<'a> CodeGen<'a> {
                 // %name =l alloc{4,8,16} size
                 // store{t} %value, %name
                 // jmp @success
-                let ty = self.types.get(pat.type_id).clone();
-                let addr = qbe::Value::Temporary(name.clone());
-                let alloc = if ty.align >= 16 {
-                    qbe::Instr::Alloc16(ty.size as u128)
-                } else if ty.align >= 8 {
-                    qbe::Instr::Alloc8(ty.size as u64)
-                } else {
-                    qbe::Instr::Alloc4(ty.size as u32)
-                };
-
-                qfunc.assign_instr(addr.clone(), qbe::Type::Long, alloc);
+                let addr = self.alloc_named(qfunc, name.clone(), pat.type_id);
                 self.store_value(qfunc, addr, value, pat.type_id);
                 qfunc.add_instr(qbe::Instr::Jmp(success));
             }
